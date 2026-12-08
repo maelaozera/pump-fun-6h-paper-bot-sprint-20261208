@@ -1,14 +1,14 @@
-// Minimal agent-fun/replay/v2 bot runtime, written for this entry.
+// Runtime bot minimal untuk agent-fun/replay/v2, ditulis buat entri ini.
 //
-// It speaks the same wire the kit's sdk/ts/makefun-bot.ts speaks: one JSON
-// line per harness message on stdin (hello, batch, done), exactly one reply
-// line per batch on stdout. stdout carries replies only; diagnostics go to
-// stderr. Deterministic: no clock, no randomness, no environment reads.
+// Ia berbicara lewat kabel yang sama dengan sdk/ts/makefun-bot.ts milik kit:
+// satu baris JSON per pesan harness di stdin (hello, batch, done), tepat satu
+// baris balasan per batch di stdout. stdout hanya membawa balasan; diagnostik
+// ke stderr. Deterministik: tanpa jam, tanpa acak, tanpa baca environment.
 //
-// The strategy never touches this file's internals; it only uses the
-// BotState passed to onBatch. BotState mirrors the kit SDK's view of the
-// world: the account, the positions, every curve's latest reserves, and
-// the orders still in flight.
+// Strategi tidak pernah menyentuh isi file ini; ia hanya memakai BotState
+// yang diteruskan ke onBatch. BotState mencerminkan pandangan SDK kit atas
+// dunia: akun, posisi, reserve terbaru tiap kurva, dan order yang masih
+// dalam perjalanan.
 
 export const PROTOCOL = 'agent-fun/replay/v2';
 export const MAX_HARNESS_LINE_BYTES = 1_048_576;
@@ -19,6 +19,20 @@ export const U64_MAX = 18_446_744_073_709_551_615n;
 
 export type U64 = string;
 export type Pubkey = string;
+
+export class ProtocolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProtocolError';
+  }
+}
+
+export class OrderError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OrderError';
+  }
+}
 
 export interface Caps {
   max_open_positions: number;
@@ -173,21 +187,7 @@ export interface SellOrder {
 
 export type Order = BuyOrder | SellOrder;
 
-export class ProtocolError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'ProtocolError';
-  }
-}
-
-export class OrderError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'OrderError';
-  }
-}
-
-/** A bonding curve the bot has seen, at its latest known reserves. */
+/** Kurva bonding yang pernah dilihat bot, pada reserve terakhir yang diketahui. */
 export interface Curve {
   readonly mint: Pubkey;
   created_slot: number | null;
@@ -211,13 +211,9 @@ export interface PendingOrder {
   readonly decided_slot: number;
 }
 
-const U64_RE = /^(0|[1-9][0-9]{0,19})$/;
-const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-const CLIENT_ID_RE = /^[A-Za-z0-9-][A-Za-z0-9_-]{0,63}$/;
-
 /**
- * Everything the bot knows, kept current by runBot before each callback.
- * Also drivable by hand for offline tests: `const s = new BotState(hello);
+ * Semua yang bot ketahui, diperbarui runBot sebelum tiap callback.
+ * Bisa juga digerakkan manual untuk tes offline: `const s = new BotState(hello);
  * s.applyBatch(batch); onBatch(s, batch)`.
  */
 export class BotState {
@@ -227,12 +223,12 @@ export class BotState {
   account: Account;
   cash: bigint;
   readonly positions = new Map<Pubkey, Holding>();
-  /** Every curve seen, by mint, in first-seen order. */
+  /** Semua kurva yang terlihat, per mint, sesuai urutan pertama dilihat. */
   readonly curves = new Map<Pubkey, Curve>();
-  /** Orders sent and not yet reported in a fill, by client_id, in send order. */
+  /** Order yang dikirim dan belum dilaporkan fill-nya, per client_id, sesuai urutan kirim. */
   readonly pending = new Map<string, PendingOrder>();
-  #used = new Set<string>();
-  #next = 1;
+  #issuedIds = new Set<string>();
+  #counter = 1;
 
   constructor(hello: Hello) {
     this.hello = hello;
@@ -240,21 +236,21 @@ export class BotState {
     this.cash = BigInt(hello.capital.lamports);
   }
 
-  /** A fresh client_id (o1, o2, ...), never one already used in this run. */
+  /** client_id segar (o1, o2, ...), bukan yang sudah dipakai di run ini. */
   clientId(): string {
-    const id = this.#freeId(null);
-    this.#used.add(id);
+    const id = this.#freshId(null);
+    this.#issuedIds.add(id);
     return id;
   }
 
-  /** Base + priority fee every sent order pays, filled or not. */
+  /** Fee dasar + prioritas yang dibayar tiap order yang dikirim, terisi atau tidak. */
   txFeeLamports(): bigint {
     return BigInt(this.hello.fees.base_fee_lamports) + BigInt(this.hello.fees.priority_fee_lamports);
   }
 
   /**
-   * The size cap on this mint now: the most this batch's buys on it may
-   * spend together; 0n when unknown or complete.
+   * Batas ukuran beli pada mint ini sekarang: paling banyak yang boleh
+   * dibelanjakan bersama oleh beli batch ini; 0n bila tidak dikenal atau complete.
    */
   maxBuyLamports(mint: Pubkey): bigint {
     const c = this.curves.get(mint);
@@ -262,14 +258,14 @@ export class BotState {
     return (c.real_quote_reserves * BigInt(this.hello.caps.max_order_bps_of_real_reserve)) / BPS;
   }
 
-  /** Mints held plus mints with a buy pending: what counts against the position cap. */
+  /** Mint yang dipegang ditambah mint dengan beli yang masih pending: yang dihitung terhadap batas posisi. */
   committedPositionCount(): number {
     const mints = new Set<Pubkey>(this.positions.keys());
     for (const p of this.pending.values()) if (p.order.side === 'buy') mints.add(p.order.mint);
     return mints.size;
   }
 
-  /** Cash minus what pending orders will take if they fill (buy amounts and every tx fee). */
+  /** Kas dikurangi yang akan diambil order pending bila terisi (jumlah beli dan tiap fee transaksi). */
   freeCashLamports(): bigint {
     const tx = this.txFeeLamports();
     let free = this.cash;
@@ -280,16 +276,16 @@ export class BotState {
     return free;
   }
 
-  /** Fold a batch in: its fills, account, marks and events (in that order). */
+  /** Lipat satu batch ke dalam: fill, akun, mark, lalu event (dalam urutan itu). */
   applyBatch(batch: Batch): void {
     this.seq = batch.seq;
     this.slot = batch.slot;
     for (const f of batch.fills) this.pending.delete(f.client_id);
-    this.#setAccount(batch.account);
+    this.#replaceAccount(batch.account);
     for (const m of batch.marks) {
       const c = this.curves.get(m.mint);
       if (c !== undefined && m.slot < c.reserves_slot) continue;
-      const curve = c ?? this.#newCurve(m.mint, null, m.slot);
+      const curve = c ?? this.#blankCurve(m.mint, null, m.slot);
       curve.virtual_token_reserves = BigInt(m.virtual_token_reserves);
       curve.virtual_quote_reserves = BigInt(m.virtual_quote_reserves);
       curve.real_token_reserves = BigInt(m.real_token_reserves);
@@ -298,13 +294,13 @@ export class BotState {
     }
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        const curve = this.#newCurve(e.mint, e.slot, e.slot);
+        const curve = this.#blankCurve(e.mint, e.slot, e.slot);
         curve.virtual_token_reserves = BigInt(e.virtual_token_reserves);
         curve.virtual_quote_reserves = BigInt(e.virtual_quote_reserves);
         curve.real_token_reserves = BigInt(e.real_token_reserves);
         curve.real_quote_reserves = 0n;
       } else if (e.event === 'TradeEvent') {
-        const curve = this.curves.get(e.mint) ?? this.#newCurve(e.mint, null, e.slot);
+        const curve = this.curves.get(e.mint) ?? this.#blankCurve(e.mint, null, e.slot);
         curve.virtual_token_reserves = BigInt(e.virtual_token_reserves);
         curve.virtual_quote_reserves = BigInt(e.virtual_quote_reserves);
         curve.real_token_reserves = BigInt(e.real_token_reserves);
@@ -312,23 +308,23 @@ export class BotState {
         curve.reserves_slot = e.slot;
         curve.trades += 1;
       } else {
-        const curve = this.curves.get(e.mint) ?? this.#newCurve(e.mint, null, e.slot);
+        const curve = this.curves.get(e.mint) ?? this.#blankCurve(e.mint, null, e.slot);
         curve.complete = true;
       }
     }
   }
 
-  /** Fold the final account in. runBot calls this before onDone. */
+  /** Lipat akun final ke dalam. runBot memanggil ini sebelum onDone. */
   applyDone(done: Done): void {
     this.seq = done.seq;
-    this.#setAccount(done.account);
+    this.#replaceAccount(done.account);
   }
 
   /**
-   * Validate what onBatch returned and turn it into wire orders (assigning
-   * missing client_ids). Throws OrderError on anything the harness would
-   * call a protocol violation, and on more orders than the per-batch cap.
-   * Does not record them.
+   * Validasi balasan onBatch dan ubah jadi order kabel (menetapkan
+   * client_id yang hilang). Melempar OrderError untuk apa pun yang akan
+   * disebut harness sebagai pelanggaran protokol, dan bila order melebihi
+   * batas per batch. Tidak mencatatnya.
    */
   toOrders(result: unknown): Order[] {
     if (result === undefined || result === null) return [];
@@ -337,11 +333,11 @@ export class BotState {
     if (result.length > cap) {
       throw new OrderError(`batch ${this.seq}: onBatch returned ${result.length} orders, over the per-batch cap (${cap})`);
     }
-    const checked = result.map((o: unknown, i: number) => checkOrder(o, `batch ${this.seq} order ${i}`));
+    const checked = result.map((o: unknown, i: number) => validateOrder(o, `batch ${this.seq} order ${i}`));
     const taken = new Set<string>();
     for (const o of checked) if (o.client_id !== undefined) taken.add(o.client_id);
     return checked.map((o) => {
-      const client_id = o.client_id ?? this.#freeId(taken);
+      const client_id = o.client_id ?? this.#freshId(taken);
       taken.add(client_id);
       return o.side === 'buy'
         ? { side: 'buy', client_id, mint: o.mint, quote_lamports: o.amount, max_slippage_bps: o.max_slippage_bps }
@@ -349,22 +345,22 @@ export class BotState {
     });
   }
 
-  /** Record orders as sent on the current batch: they stay pending until their fill arrives. */
+  /** Catat order sebagai terkirim pada batch ini: tetap pending sampai fill-nya tiba. */
   recordOrders(orders: readonly Order[]): void {
     for (const order of orders) {
-      this.#used.add(order.client_id);
+      this.#issuedIds.add(order.client_id);
       this.pending.set(order.client_id, { order, seq: this.seq, decided_slot: this.slot });
     }
   }
 
-  #freeId(taken: Set<string> | null): string {
+  #freshId(taken: Set<string> | null): string {
     for (;;) {
-      const id = `o${this.#next++}`;
-      if (!this.#used.has(id) && (taken === null || !taken.has(id))) return id;
+      const id = `o${this.#counter++}`;
+      if (!this.#issuedIds.has(id) && (taken === null || !taken.has(id))) return id;
     }
   }
 
-  #newCurve(mint: Pubkey, created: number | null, slot: number): Curve {
+  #blankCurve(mint: Pubkey, created: number | null, slot: number): Curve {
     const curve: Curve = {
       mint,
       created_slot: created,
@@ -380,7 +376,7 @@ export class BotState {
     return curve;
   }
 
-  #setAccount(account: Account): void {
+  #replaceAccount(account: Account): void {
     this.account = account;
     this.cash = BigInt(account.cash_lamports);
     this.positions.clear();
@@ -391,7 +387,11 @@ export class BotState {
   }
 }
 
-interface CheckedOrder {
+const U64_PATTERN = /^(0|[1-9][0-9]{0,19})$/;
+const ADDRESS_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const CLIENT_PATTERN = /^[A-Za-z0-9-][A-Za-z0-9_-]{0,63}$/;
+
+interface ValidatedOrder {
   side: Side;
   client_id: string | undefined;
   mint: Pubkey;
@@ -399,18 +399,18 @@ interface CheckedOrder {
   max_slippage_bps: number;
 }
 
-const BUY_KEYS = new Set(['side', 'client_id', 'mint', 'quote_lamports', 'max_slippage_bps']);
-const SELL_KEYS = new Set(['side', 'client_id', 'mint', 'token_amount', 'max_slippage_bps']);
+const BUY_FIELDS = new Set(['side', 'client_id', 'mint', 'quote_lamports', 'max_slippage_bps']);
+const SELL_FIELDS = new Set(['side', 'client_id', 'mint', 'token_amount', 'max_slippage_bps']);
 
-function checkOrder(value: unknown, where: string): CheckedOrder {
+function validateOrder(value: unknown, where: string): ValidatedOrder {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new OrderError(`${where}: expected an order object`);
   const o = value as Record<string, unknown>;
   if (o.side !== 'buy' && o.side !== 'sell') throw new OrderError(`${where}: side must be "buy" or "sell"`);
-  const allowed = o.side === 'buy' ? BUY_KEYS : SELL_KEYS;
+  const allowed = o.side === 'buy' ? BUY_FIELDS : SELL_FIELDS;
   for (const k of Object.keys(o)) {
     if (!allowed.has(k)) throw new OrderError(`${where}: unknown key "${k}" on a ${o.side} order`);
   }
-  if (typeof o.mint !== 'string' || !PUBKEY_RE.test(o.mint)) throw new OrderError(`${where}: mint must be a base58 address`);
+  if (typeof o.mint !== 'string' || !ADDRESS_PATTERN.test(o.mint)) throw new OrderError(`${where}: mint must be a base58 address`);
   const amountKey = o.side === 'buy' ? 'quote_lamports' : 'token_amount';
   const amount = toU64(o[amountKey], `${where}: ${amountKey}`);
   const bps = o.max_slippage_bps;
@@ -419,7 +419,7 @@ function checkOrder(value: unknown, where: string): CheckedOrder {
   }
   let client_id: string | undefined;
   if (o.client_id !== undefined) {
-    if (typeof o.client_id !== 'string' || !CLIENT_ID_RE.test(o.client_id)) {
+    if (typeof o.client_id !== 'string' || !CLIENT_PATTERN.test(o.client_id)) {
       throw new OrderError(`${where}: client_id must be 1-64 of [A-Za-z0-9_-] not starting with _`);
     }
     client_id = o.client_id;
@@ -427,17 +427,17 @@ function checkOrder(value: unknown, where: string): CheckedOrder {
   return { side: o.side, client_id, mint: o.mint, amount, max_slippage_bps: bps };
 }
 
-/** An amount as a canonical u64 decimal string; throws OrderError when it is not one. */
+/** Suatu jumlah sebagai string desimal u64 kanonis; melempar OrderError bila bukan. */
 export function toU64(value: unknown, what = 'amount'): U64 {
   let n: bigint | null = null;
   if (typeof value === 'bigint') n = value;
   else if (typeof value === 'number' && Number.isSafeInteger(value)) n = BigInt(value);
-  else if (typeof value === 'string' && U64_RE.test(value)) n = BigInt(value);
+  else if (typeof value === 'string' && U64_PATTERN.test(value)) n = BigInt(value);
   if (n === null || n < 0n || n > U64_MAX) throw new OrderError(`${what} must be a u64 (bigint, decimal string or safe integer)`);
   return n.toString();
 }
 
-function describe(value: unknown): string {
+function describeValue(value: unknown): string {
   if (typeof value === 'bigint') return `${value}n`;
   if (typeof value === 'string') return JSON.stringify(value.length > 80 ? `${value.slice(0, 77)}...` : value);
   if (value === null || typeof value !== 'object') return String(value);
@@ -445,9 +445,10 @@ function describe(value: unknown): string {
 }
 
 /**
- * Split a byte stream into lines (`\n`-terminated, a trailing `\r` dropped),
- * each decoded as strict UTF-8. A line longer than maxBytes throws
- * ProtocolError; an unterminated last line is yielded.
+ * Pecah aliran byte jadi baris (diakhiri `\n`, `\r` di ujung dibuang),
+ * masing-masing didekode sebagai UTF-8 ketat. Baris yang lebih panjang dari
+ * maxBytes melempar ProtocolError; baris terakhir tanpa terminator tetap
+ * dihasilkan.
  */
 export async function* readLines(
   input: AsyncIterable<Uint8Array | string>,
@@ -455,30 +456,30 @@ export async function* readLines(
 ): AsyncGenerator<string> {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  let parts: Uint8Array[] = [];
-  let size = 0;
-  let lineNo = 0;
-  const take = (last: Uint8Array): string => {
+  let chunks: Uint8Array[] = [];
+  let buffered = 0;
+  let lineIndex = 0;
+  const emitLine = (last: Uint8Array): string => {
     let bytes: Uint8Array = last;
-    if (parts.length > 0) {
-      bytes = new Uint8Array(size);
+    if (chunks.length > 0) {
+      bytes = new Uint8Array(buffered);
       let at = 0;
-      for (const p of [...parts, last]) {
+      for (const p of [...chunks, last]) {
         bytes.set(p, at);
         at += p.byteLength;
       }
     }
-    parts = [];
-    size = 0;
-    lineNo++;
+    chunks = [];
+    buffered = 0;
+    lineIndex++;
     if (bytes.byteLength > 0 && bytes[bytes.byteLength - 1] === 0x0d) bytes = bytes.subarray(0, bytes.byteLength - 1);
     try {
       return decoder.decode(bytes);
     } catch {
-      throw new ProtocolError(`input line ${lineNo} is not valid UTF-8`);
+      throw new ProtocolError(`input line ${lineIndex} is not valid UTF-8`);
     }
   };
-  const tooLong = (n: number) => new ProtocolError(`input line ${lineNo + 1} is over ${maxBytes} bytes (${n} so far)`);
+  const oversizeError = (n: number) => new ProtocolError(`input line ${lineIndex + 1} is over ${maxBytes} bytes (${n} so far)`);
   for await (const chunk of input) {
     const bytes = typeof chunk === 'string' ? encoder.encode(chunk) : chunk;
     let start = 0;
@@ -486,19 +487,19 @@ export async function* readLines(
       const nl = bytes.indexOf(0x0a, start);
       if (nl === -1) break;
       const piece = bytes.subarray(start, nl);
-      if (size + piece.byteLength > maxBytes) throw tooLong(size + piece.byteLength);
-      size += piece.byteLength;
-      yield take(piece);
+      if (buffered + piece.byteLength > maxBytes) throw oversizeError(buffered + piece.byteLength);
+      buffered += piece.byteLength;
+      yield emitLine(piece);
       start = nl + 1;
     }
     if (start < bytes.byteLength) {
       const rest = new Uint8Array(bytes.subarray(start));
-      size += rest.byteLength;
-      if (size > maxBytes) throw tooLong(size);
-      parts.push(rest);
+      buffered += rest.byteLength;
+      if (buffered > maxBytes) throw oversizeError(buffered);
+      chunks.push(rest);
     }
   }
-  if (size > 0) yield take(new Uint8Array(0));
+  if (buffered > 0) yield emitLine(new Uint8Array(0));
 }
 
 export interface LineWriter {
@@ -526,10 +527,10 @@ export interface RunResult {
 }
 
 /**
- * Speak agent-fun/replay/v2 on stdin/stdout until done, then stop reading
- * and resolve (the process exits once stdout drains, even when the harness
- * keeps stdin open). Rejects with ProtocolError, OrderError or whatever a
- * callback threw; unhandled, that ends the process with exit code 1.
+ * Berbicara agent-fun/replay/v2 lewat stdin/stdout sampai done, lalu berhenti
+ * membaca dan resolve (proses keluar begitu stdout terkuras, sekalipun harness
+ * tetap membuka stdin). Menolak dengan ProtocolError, OrderError, atau apa pun
+ * yang dilempar callback; tanpa penanganan, proses berakhir dengan kode keluar 1.
  */
 export async function runBot(bot: Bot, io: BotIO = {}): Promise<RunResult> {
   const input = io.input ?? process.stdin;
@@ -551,13 +552,13 @@ export async function runBot(bot: Bot, io: BotIO = {}): Promise<RunResult> {
     if (type === 'hello') {
       const hello = msg as Hello;
       if (state !== null) throw new ProtocolError(`input line ${lineNo}: a second hello`);
-      if (hello.protocol !== PROTOCOL) throw new ProtocolError(`the harness speaks ${describe(hello.protocol)}; this shim speaks ${PROTOCOL}`);
+      if (hello.protocol !== PROTOCOL) throw new ProtocolError(`the harness speaks ${describeValue(hello.protocol)}; this shim speaks ${PROTOCOL}`);
       state = new BotState(hello);
       await bot.onHello?.(state);
     } else if (type === 'batch') {
       const batch = msg as Batch;
       if (state === null) throw new ProtocolError(`input line ${lineNo}: a batch before hello`);
-      checkBatch(batch, lineNo);
+      assertBatch(batch, lineNo);
       state.applyBatch(batch);
       const orders = state.toOrders(await bot.onBatch(state, batch));
       const text = JSON.stringify({ type: 'reply', seq: batch.seq, orders });
@@ -566,7 +567,7 @@ export async function runBot(bot: Bot, io: BotIO = {}): Promise<RunResult> {
         throw new OrderError(`batch ${batch.seq}: the reply is ${bytes} bytes (max ${MAX_BOT_LINE_BYTES})`);
       }
       state.recordOrders(orders);
-      await writeLine(output, `${text}\n`);
+      await flushLine(output, `${text}\n`);
       batches++;
     } else if (type === 'done') {
       const done = msg as Done;
@@ -575,13 +576,13 @@ export async function runBot(bot: Bot, io: BotIO = {}): Promise<RunResult> {
       await bot.onDone?.(state, done);
       return { state, done, batches };
     } else {
-      throw new ProtocolError(`input line ${lineNo}: unknown message type ${describe(type)}`);
+      throw new ProtocolError(`input line ${lineNo}: unknown message type ${describeValue(type)}`);
     }
   }
   throw new ProtocolError(state === null ? 'input ended before hello' : `input ended before done (after ${batches} batches)`);
 }
 
-function checkBatch(batch: Batch, lineNo: number): void {
+function assertBatch(batch: Batch, lineNo: number): void {
   const ok =
     Number.isSafeInteger(batch.seq) &&
     Number.isSafeInteger(batch.slot) &&
@@ -594,7 +595,7 @@ function checkBatch(batch: Batch, lineNo: number): void {
   if (!ok) throw new ProtocolError(`input line ${lineNo}: malformed batch`);
 }
 
-function writeLine(output: LineWriter, text: string): Promise<void> | void {
+function flushLine(output: LineWriter, text: string): Promise<void> | void {
   const ok = output.write(text);
   if (ok === false && typeof output.once === 'function') {
     const once = output.once.bind(output);
